@@ -1,0 +1,126 @@
+name: build-6.12
+
+on:
+  workflow_dispatch:
+    inputs:
+      tree_url:
+        description: "Kernel tree to build (fork ini ke akun sendiri)"
+        required: false
+        default: "https://github.com/mmetem55/android_kernel_infinix_X6837"
+      tree_branch:
+        description: "Branch tree"
+        required: false
+        default: "android16-6.12"
+      target:
+        description: "Bazel target"
+        required: false
+        default: "//common:kernel_aarch64_dist"
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      # Runner gratis = 4 core / 16 GB. Build ini butuh >=18 GiB tanpa swap.
+      # Swap + batas job di bawah mencegah OOM-kill yang muncul cuma sebagai "Killed".
+      JOBS: "4"
+      LOCAL_RAM_MB: "12000"
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Add swap (16 GB)
+        run: |
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            dwarves cpio rsync zip unzip python3 git curl jq \
+            libncurses-dev device-tree-compiler
+          echo "clang: $(clang --version | head -1)"
+
+      - name: Checkout manifest (Kleaf kernel/common)
+        run: |
+          git clone --depth=1 -b common-android16-6.12 \
+            https://android.googlesource.com/kernel/manifest \
+            "$GITHUB_WORKSPACE/kernel"
+          cd "$GITHUB_WORKSPACE/kernel"
+          ./real_manifest.py --branch common-android16-6.12 > /dev/null 2>&1 || true
+
+      - name: Fetch manifest
+        working-directory: kernel
+        run: |
+          git config --global user.email ci@localhost
+          git config --global user.name ci
+          ./real_manifest.py 2>/dev/null || true
+
+      - name: Replace kernel/common with target tree
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel"
+          rm -rf common
+          git clone --depth=1 -b "${{ inputs.tree_branch }}" "${{ inputs.tree_url }}" common
+          # Kleaf butuh kernel/common berbentuk repo Kleaf; kalau tree-nya bukan,
+          # build akan gagal di sini. Itu sinyal yang benar, bukan bug workflow.
+          test -x common/tools/bazel || { echo "::error::common/tools/bazel tidak ada, tree bukan workspace Kleaf"; exit 1; }
+          git -C common log -1 --oneline
+
+      - name: Bazel cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+          key: bazel-${{ github.sha }}-${{ hashFiles('kernel/**/WORKSPACE*') }}
+          restore-keys: |
+            bazel-
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          echo "clang pinned by Kleaf toolchain (19.1.4 yang diharapkan)"
+          common/tools/bazel run "${{ inputs.target }}" \
+            --config=fast \
+            --jobs=$JOBS \
+            --local_ram_resources=$LOCAL_RAM_MB \
+            --disk_cache=$HOME/.cache/bazel-disk \
+            -- 2>&1 | tee build.log
+
+      - name: Report RAM peak
+        if: always()
+        run: free -h; dmesg 2>/dev/null | grep -i -E 'killed process|out of memory' | tail -20 || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dist-${{ github.run_number }}
+          if-no-files-found: warn
+          path: |
+            kernel/bazel-bin/common/kernel_aarch64_dist/**
+            kernel/**/*.dtb
+            kernel/build.log
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          if-no-files-found: warn
+          path: kernel/build.log
