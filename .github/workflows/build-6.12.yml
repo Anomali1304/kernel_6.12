@@ -4,17 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       tree_url:
-        description: "Kernel tree to build (fork ini ke akun sendiri)"
+        description: "Kernel tree to build"
         required: false
-        default: "https://github.com/mmetem55/android_kernel_infinix_X6837"
+        default: "https://github.com/Anomali1304/android_kernel_infinix_X6837"
       tree_branch:
         description: "Branch tree"
         required: false
         default: "android16-6.12"
       target:
-        description: "Bazel target"
+        description: "Bazel dist target"
         required: false
-        default: "//common:kernel_aarch64_dist"
+        default: "//common/X6837:X6837_dist"
+      board:
+        description: "Kleaf board prefix (X6837 today, rock later)"
+        required: false
+        default: "X6837"
 
 concurrency:
   group: build-${{ github.ref }}
@@ -26,8 +30,6 @@ jobs:
     timeout-minutes: 350
 
     env:
-      # Runner gratis = 4 core / 16 GB. Build ini butuh >=18 GiB tanpa swap.
-      # Swap + batas job di bawah mencegah OOM-kill yang muncul cuma sebagai "Killed".
       JOBS: "4"
       LOCAL_RAM_MB: "12000"
 
@@ -38,12 +40,21 @@ jobs:
                       /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - name: Add swap (16 GB)
+      - name: Ensure swap (top up only, never touch an active swapfile)
         run: |
-          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set -euo pipefail
+          # The hosted runner already ships an active /swapfile. fallocate on it
+          # returns "Text file busy" and, with set -e, kills the whole job.
+          # Only add swap when the existing total is below 12G, on a NEW path.
+          total_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          echo "existing swap: $((total_kb/1024)) MiB"
+          if [ "$total_kb" -lt 12582912 ]; then
+            sudo fallocate -l 12G /swap-extra || sudo dd if=/dev/zero of=/swap-extra bs=1M count=12288
+            sudo chmod 600 /swap-extra
+            sudo mkswap /swap-extra
+            sudo swapon /swap-extra
+          fi
+          swapon --show
           free -h
 
       - name: Install build deps
@@ -55,20 +66,19 @@ jobs:
             libncurses-dev device-tree-compiler
           echo "clang: $(clang --version | head -1)"
 
-      - name: Checkout manifest (Kleaf kernel/common)
+      - name: Checkout Kleaf manifest
         run: |
           git clone --depth=1 -b common-android16-6.12 \
             https://android.googlesource.com/kernel/manifest \
             "$GITHUB_WORKSPACE/kernel"
-          cd "$GITHUB_WORKSPACE/kernel"
-          ./real_manifest.py --branch common-android16-6.12 > /dev/null 2>&1 || true
 
-      - name: Fetch manifest
+      - name: Fetch manifest projects
         working-directory: kernel
         run: |
           git config --global user.email ci@localhost
           git config --global user.name ci
           ./real_manifest.py 2>/dev/null || true
+          git config --global http.postBuffer 524288000
 
       - name: Replace kernel/common with target tree
         run: |
@@ -76,9 +86,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel"
           rm -rf common
           git clone --depth=1 -b "${{ inputs.tree_branch }}" "${{ inputs.tree_url }}" common
-          # Kleaf butuh kernel/common berbentuk repo Kleaf; kalau tree-nya bukan,
-          # build akan gagal di sini. Itu sinyal yang benar, bukan bug workflow.
-          test -x common/tools/bazel || { echo "::error::common/tools/bazel tidak ada, tree bukan workspace Kleaf"; exit 1; }
+          test -x common/tools/bazel || { echo "::error::common/tools/bazel missing, tree is not a Kleaf workspace"; exit 1; }
+          test -d "common/${{ inputs.board }}" || { echo "::error::common/${{ inputs.board }} missing, wrong board prefix"; exit 1; }
           git -C common log -1 --oneline
 
       - name: Bazel cache
@@ -86,25 +95,29 @@ jobs:
         with:
           path: |
             ~/.cache/bazel
-          key: bazel-${{ github.sha }}-${{ hashFiles('kernel/**/WORKSPACE*') }}
+            ~/.cache/bazel-disk
+          key: bazel-${{ github.sha }}-${{ inputs.board }}-${{ hashFiles('kernel/**/WORKSPACE*') }}
           restore-keys: |
+            bazel-${{ inputs.board }}-
             bazel-
 
       - name: Build
         working-directory: kernel
         run: |
           set -o pipefail
-          echo "clang pinned by Kleaf toolchain (19.1.4 yang diharapkan)"
           common/tools/bazel run "${{ inputs.target }}" \
             --config=fast \
             --jobs=$JOBS \
             --local_ram_resources=$LOCAL_RAM_MB \
             --disk_cache=$HOME/.cache/bazel-disk \
-            -- 2>&1 | tee build.log
+            -- --destdir="$GITHUB_WORKSPACE/dist" \
+            2>&1 | tee build.log
 
       - name: Report RAM peak
         if: always()
-        run: free -h; dmesg 2>/dev/null | grep -i -E 'killed process|out of memory' | tail -20 || true
+        run: |
+          free -h
+          dmesg 2>/dev/null | grep -i -E 'killed process|out of memory' | tail -20 || true
 
       - name: Upload artifacts
         if: always()
@@ -113,7 +126,7 @@ jobs:
           name: kernel-dist-${{ github.run_number }}
           if-no-files-found: warn
           path: |
-            kernel/bazel-bin/common/kernel_aarch64_dist/**
+            dist/**
             kernel/**/*.dtb
             kernel/build.log
 
